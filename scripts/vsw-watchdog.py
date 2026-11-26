@@ -70,6 +70,44 @@ def pid_alive(pid: int) -> bool:
         kernel32.CloseHandle(handle)
 
 
+
+def boot_marker() -> float:
+    """这一次开机的时间点（epoch 秒，差一两秒无所谓）。
+
+    锁里必须记它，因为 **PID 会被回收**：重启之后上一轮看门狗的 PID 可能落到别的
+    进程头上（实测 13572 变成了 RuntimeBroker.exe）。只看「这个 PID 还活着」就会
+    以为锁还有效，于是每次开机都「已经有一个看门狗在跑了」然后自己退出，服务永远
+    起不来 —— 这就是 r49 之前那个「vsw 启动不了」的真因。
+    """
+    if os.name != "nt":
+        return 0.0
+    try:
+        ticks = ctypes.windll.kernel32.GetTickCount64()
+        return round(time.time() - ticks / 1000.0, 1)
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def process_create_time(pid: int) -> float:
+    """进程创建时间（epoch 秒）；拿不到就返回 0.0。"""
+    if os.name != "nt" or pid <= 0:
+        return 0.0
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.OpenProcess(0x1000, False, int(pid))
+    if not handle:
+        return 0.0
+    try:
+        created = ctypes.c_ulonglong()
+        exited = ctypes.c_ulonglong()
+        kernel = ctypes.c_ulonglong()
+        user = ctypes.c_ulonglong()
+        if not kernel32.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited),
+                                       ctypes.byref(kernel), ctypes.byref(user)):
+            return 0.0
+        return created.value / 1e7 - 11644473600.0
+    finally:
+        kernel32.CloseHandle(handle)
+
 def tail(text: str, limit: int = 400) -> str:
     text = text.strip()
     return text if len(text) <= limit else "…" + text[-limit:]
@@ -195,11 +233,27 @@ class Watchdog:
             except (OSError, ValueError):
                 other = {}
             pid = int(other.get("pid") or 0)
-            if pid and pid != os.getpid() and pid_alive(pid):
+            started_at = float(other.get("started_at") or 0.0)
+            same_boot = True
+            if "boot" in other:   # 旧格式没有 boot 字段，只能保守地当同一次开机
+                try:
+                    same_boot = abs(float(other.get("boot") or 0.0) - boot_marker()) < 300.0
+                except (TypeError, ValueError):
+                    same_boot = True
+            created = process_create_time(pid) if pid else 0.0
+            # PID 复用的铁证：这个 PID 的进程比锁还「年轻」，说明锁的主人早死了
+            recycled = bool(created and started_at and created > started_at + 5.0)
+            if pid and pid != os.getpid() and pid_alive(pid) and same_boot and not recycled:
                 self.log.write(f"已经有一个看门狗在跑了（PID {pid}），这个进程退出")
                 return False
-            self.log.write(f"清掉过期的锁（PID {pid or '?'} 已经不在了）")
-        payload = {"pid": os.getpid(), "port": self.opts.port, "started_at": now()}
+            if pid and pid_alive(pid) and (not same_boot or recycled):
+                self.log.write(
+                    f"清掉上一次开机留下的锁（PID {pid} 已经被别的进程复用了："
+                    f"{'不是同一次开机' if not same_boot else '进程比锁年轻'}）")
+            else:
+                self.log.write(f"清掉过期的锁（PID {pid or '?'} 已经不在了）")
+        payload = {"pid": os.getpid(), "port": self.opts.port, "started_at": now(),
+                   "boot": boot_marker()}
         with open(self.lock_path, "w", encoding="utf-8", newline="\n") as fh:
             json.dump(payload, fh, ensure_ascii=False)
         return True

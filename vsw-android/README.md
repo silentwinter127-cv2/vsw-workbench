@@ -952,7 +952,7 @@ uninstall_watchdog.bat                       :: 拆
 - Job Object：看门狗被 `taskkill /F` 时服务一起收掉，不会留孤儿进程占着端口。
 
 实测：`taskkill /PID 12352 /F` → 约 8 秒后 `/api/health` 恢复（新 PID 7512、`restarts: 2`）。
-探针 `../scripts/vsw-probe-watchdog.py`（24 项）覆盖全部这些行为。
+探针 `../scripts/vsw-probe-watchdog.py`（26 项）覆盖全部这些行为，包括「重启后锁里的 PID 被别的进程复用了，也不许挡住这次启动」（r49 修的正是这个：一次开机后 vsw 怎么都起不来）。
 
 ### 导入完搜图点不动、深挖没结果、抓图自己滚动（r48）
 

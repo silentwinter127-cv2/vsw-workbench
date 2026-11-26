@@ -849,7 +849,9 @@ uninstall_watchdog.bat        :: 拆干净
 ```
 
 状态 `vsw\data\logs\watchdog-status.json`，日志 `watchdog.log` / `server.log`。
-探针 `scripts/vsw-probe-watchdog.py`（24 项）在临时目录里把上面每条都跑一遍，包括「taskkill 之后自己回来」。
+探针 `scripts/vsw-probe-watchdog.py`（26 项）在临时目录里把上面每条都跑一遍，包括「taskkill 之后自己回来」和「上一次开机留下的锁（PID 被回收）不许挡住这次启动」。
+
+**锁里记 `boot` 是有原因的**：只记 PID 的话，重启后那个号可能被别的进程（实测是 `RuntimeBroker.exe`）接手，看门狗就以为「还有人在跑」，每次开机都退出 3 —— 表现就是「vsw 起不来」。
 
 ### 导入完按钮点不动 / 深挖没结果 / 抓图自动滚（r48）
 

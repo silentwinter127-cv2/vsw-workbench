@@ -10,6 +10,7 @@
   D. 端口上已经有别人开的服务时，看门狗先「接管监控」而不是抢着再起一个；
   E. `--once` 只问一次健康，不常驻；
   F. 锁文件在退出后清掉（下次开机不会以为还有人占着）。
+  G. 上一次开机留下的锁（PID 被别的进程回收了）不会挡住这次开机启动 —— r49 修的就是这个。
 
 用法：python scripts/vsw-probe-watchdog.py
 """
@@ -150,7 +151,11 @@ def main() -> int:
     root2 = os.path.join(base, "data2")
     os.makedirs(root2, exist_ok=True)
     port2 = free_port()
+    root3 = os.path.join(base, "data3")
+    os.makedirs(root3, exist_ok=True)
+    port3 = free_port()
     dog: Optional[subprocess.Popen] = None
+    dog3: Optional[subprocess.Popen] = None
     dog2: Optional[subprocess.Popen] = None
     manual: Optional[subprocess.Popen] = None
     try:
@@ -190,6 +195,22 @@ def main() -> int:
         log_text = read_log(root)
         check("日志说明了「已经有一个看门狗在跑」", "已经有一个看门狗在跑" in log_text, log_text[-300:])
         check("端口上的服务没被第二个看门狗搞乱", health(port).get("ok") is True, health(port))
+
+        # ---------------- C2. 上一次开机留下的锁（PID 被复用） ----------------
+        # 真事：2026-11-26 重启后，锁里记的 13572 被 RuntimeBroker.exe 复用了，
+        # 「PID 还活着」→ 判锁有效 → 每次开机都退出 3，服务永远起不来。
+        lock3 = os.path.join(root3, "logs", "watchdog.lock")
+        os.makedirs(os.path.dirname(lock3), exist_ok=True)
+        with open(lock3, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump({"pid": os.getpid(),            # 活着的进程（探针自己），但比锁年轻
+                       "port": port3,
+                       "started_at": time.time() - 3600.0,
+                       "boot": 1.0}, fh)              # 上一次开机
+        dog3 = start_dog(root3, port3)
+        reused_up = wait_for(lambda: health(port3).get("ok"), 150, 1.0)
+        check("上一次开机留下的锁不该挡住这次启动（PID 被复用）", reused_up, health(port3).get("error"))
+        reused_log = read_log(root3)
+        check("日志说明了这是「上一次开机留下的锁」", "上一次开机留下的锁" in reused_log, reused_log[-300:])
 
         # ---------------- E. --once ----------------
         once = subprocess.run(
@@ -243,10 +264,13 @@ def main() -> int:
             kill_tree(dog)
         if dog2 is not None:
             kill_tree(dog2)
+        if dog3 is not None:
+            kill_tree(dog3)
         if manual is not None:
             kill_pid(int(manual.pid or 0))
         cleanup_leftovers(root)
         cleanup_leftovers(root2)
+        cleanup_leftovers(root3)
         shutil.rmtree(base, ignore_errors=True)
         print(f"\n{PASS} 通过 / {FAIL} 失败")
     return 0 if FAIL == 0 else 1

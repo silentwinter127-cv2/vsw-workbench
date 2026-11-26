@@ -509,7 +509,7 @@ python scripts/vsw-probe-tunnel.py      # 35 项：公网通道解析、XFF 优�
 python scripts/vsw-probe-sso.py         # 39 项：绑定令牌只存哈希、一次性票据、/sso 落地页、撤销立刻生效
 python scripts/vsw-probe-auto.py       # 24 项：自动搜图的候选挑选、串行跑批、失败不中断、谁能开跑
 python scripts/vsw-probe-update.py     # 43 项
-python scripts/vsw-probe-watchdog.py   # 24 项：拉起服务、被 taskkill 后自己续跑、单实例锁、接管模式、硬杀不留孤儿：版本比较、下载与 SHA256、匿名可取、GitHub 兜底、坏 version.json
+python scripts/vsw-probe-watchdog.py   # 26 项：拉起服务、被 taskkill 后自己续跑、单实例锁、接管模式、硬杀不留孤儿：版本比较、下载与 SHA256、匿名可取、GitHub 兜底、坏 version.json
 ```
 
 ### 加了身份之后，每条"绕开请求头"的通道都要过一遍
@@ -944,7 +944,37 @@ install_watchdog.bat system   :: 注册 ONSTART + SYSTEM 的那个任务
 但没在 SYSTEM 会话里跑过「浏览器自动搜图」—— 无头浏览器在会话 0 的权限模型和桌面上不一样，所以默认没给你开。
 
 实测（这台机器）：注册任务 → `schtasks /Run` → 服务从零拉起（vision true）；`taskkill /PID 12352 /F` →
-短暂不通 → **约 8 秒后**恢复（新 PID 7512，`restarts: 2`）。探针 `scripts/vsw-probe-watchdog.py` 24 项把这些都钉住了。
+短暂不通 → **约 8 秒后**恢复（新 PID 7512，`restarts: 2`）。探针 `scripts/vsw-probe-watchdog.py` 26 项把这些都钉住了。
+
+## 重启之后 vsw 起不来：一把「上次开机的锁」挡在门外（r49）
+
+**现象**：重启电脑后打开 `http://127.0.0.1:8799/` 打不开；`8799` 没有监听、没有任何 vsw 进程；
+计划任务是 `Ready` 而不是 `Running`；手动 `schtasks /Run` 还返回 `SUCCESS`，但什么也没起来。
+
+**真因**：看门狗的单实例锁 `vsw\data\logs\watchdog.lock` 里记着 `{"pid": 13572, "started_at": 2026-11-23 09:45:50}`
+——上一次开机那次运行的进程号。重启之后 Windows **把 13572 这个号发给了 `RuntimeBroker.exe`**，
+而 `acquire_lock()` 只问了一句「这个 PID 还活着吗」，答案是「活着」，于是：
+
+```
+[2026-11-26 12:25:40] 已经有一个看门狗在跑了（PID 13572），这个进程退出
+```
+
+退出码 3，触发器（`ONLOGON`，其实一直是好的）每次开机都正常点火、每次都被这把假锁弹回来。
+**PID 会被回收**这件事，把「PID 活着 = 锁的主人还活着」这个前提弄假了。
+
+**修法**：锁里多记一个 `boot`（`boot_marker()` = `time.time() - GetTickCount64()/1000`，即这一次开机的时间点），
+`acquire_lock()` 改成三重判据 —— 只有 **PID 活着** 且 **同一次开机** 且 **进程比锁老**，才认「还有人在跑」；
+否则清掉锁继续启动。缺 `boot` 字段的旧锁保守地当同一次开机（升级兼容）。日志会写清楚是哪一种：
+
+```
+[2026-11-26 12:35:34] 清掉上一次开机留下的锁（PID 10524 已经被别的进程复用了：不是同一次开机）
+```
+
+**验证**：探针 `scripts/vsw-probe-watchdog.py` 24 → **26 项**，新增「上一次开机留下的锁不该挡住这次启动（PID 被复用）」
+与「日志说明了这是上一次开机留下的锁」；真机也按原样复现了一遍（伪造锁 + 起任务），服务 10 秒内起、
+`/api/health` 200、`vision: true`。
+
+**顺带确认**：`ONLOGON` 触发器没问题，不用改成 `ONSTART`；问题全在那把锁上。
 
 ## 导入完按钮点不动、深挖老是「没找到」、抓图自己往下滚（r48）
 
